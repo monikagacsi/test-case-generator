@@ -467,6 +467,7 @@ def test_every_page_is_accessible_and_fits_small_windows(page, site, path, fille
 def test_the_main_path_works_with_only_the_keyboard(page, site):
     site.with_cases()
     page.goto("/")
+    expect(page.get_by_role("link", name="Start reviewing")).to_be_visible()
     page.keyboard.press("Tab")
     expect(page.get_by_text("Skip to content")).to_be_focused()
     page.keyboard.press("Enter")
