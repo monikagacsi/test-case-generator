@@ -8,6 +8,10 @@ export. An AI writes the drafts, and you decide what is good enough to keep.
 The app runs on your own computer. It has no account and no tracking, and it
 works with a free local model, Google Gemini's free tier, or Claude.
 
+[Project page](https://monikagacsi.github.io/test-case-generator/) |
+[Latest release](https://github.com/monikagacsi/test-case-generator/releases/latest) |
+[What changed](./CHANGELOG.md)
+
 ![Reviewing a test case next to the requirement it checks](docs/images/review.png)
 
 ## Start

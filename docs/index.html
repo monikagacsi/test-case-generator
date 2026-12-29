@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test Case Generator</title>
+<meta name="description" content="Turn user stories and OpenAPI files into test cases you can review, edit and export. Runs on your own computer.">
+<meta property="og:title" content="Test Case Generator">
+<meta property="og:description" content="Turn user stories into test cases you can review, edit and export. Runs on your own computer.">
+<meta property="og:image" content="https://monikagacsi.github.io/test-case-generator/images/social.png">
+<meta property="og:url" content="https://monikagacsi.github.io/test-case-generator/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="preload" href="assets/figtree.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/page.css">
+<script src="assets/page.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top wrap">
+  <img src="assets/logo.svg" alt="" width="44" height="44">
+  <span>Test Case Generator</span>
+  <nav aria-label="Main"><a href="#data">Your data</a><a href="#start">Start</a><a href="https://github.com/monikagacsi/test-case-generator">Code</a></nav>
+</header>
+<main id="main" tabindex="-1">
+
+<section class="hero">
+  <div class="wrap">
+    <h1>Turn a user story into test cases</h1>
+    <p class="lead">An AI writes the drafts. You accept, fix or reject each one, then export them for your team. The app runs on your own computer.</p>
+    <p class="actions"><a class="btn" href="https://github.com/monikagacsi/test-case-generator/releases/latest">Get the latest release</a><a class="btn quiet" href="#start">See how to start</a></p>
+
+    <div class="deal">
+      <section class="story" aria-labelledby="story-title">
+        <h2 id="story-title">Account lockout after failed logins</h2>
+        <p>As a security administrator, I want to lock an account after several failed logins, so that I can stop password guessing.</p>
+        <h3 id="pick">Choose a requirement to see what tests it</h3>
+        <div class="requirements" role="group" aria-labelledby="pick">
+          <button type="button" aria-pressed="false" data-requirement="1">The account locks after 5 wrong passwords in a row.</button>
+          <button type="button" aria-pressed="false" data-requirement="2">A locked account shows how to unlock it.</button>
+          <button type="button" aria-pressed="false" data-requirement="3">A successful login resets the counter to zero.</button>
+        </div>
+        <p id="found" role="status">6 example test cases</p>
+      </section>
+      <div class="cards">
+        <details class="functional" data-checks="1"><summary><b>Functional</b>Account locks on the fifth failed login</summary><ol><li>Enter a wrong password four times. <i>The account stays open.</i></li><li>Enter a wrong password a fifth time. <i>The account is locked and the lock message is displayed.</i></li></ol></details>
+        <details class="functional" data-checks="3"><summary><b>Functional</b>Correct login after four failures resets the counter</summary><ol><li>Enter a wrong password four times, then log in correctly. <i>The dashboard is displayed.</i></li><li>Log out and enter a wrong password once. <i>The account stays open.</i></li></ol></details>
+        <details class="negative" data-checks="2"><summary><b>Negative</b>Locked account refuses the correct password</summary><ol><li>Open the login page for a locked account. <i>The login form is displayed.</i></li><li>Enter the correct password. <i>Login is refused and the unlock instructions are displayed.</i></li></ol></details>
+        <details class="negative" data-checks="1"><summary><b>Negative</b>Unknown email never shows a lock message</summary><ol><li>Enter an email that has no account six times. <i>The same general error is shown each time.</i></li></ol></details>
+        <details class="boundary" data-checks="1"><summary><b>Boundary</b>Four failures leave the account open</summary><ol><li>Enter a wrong password four times. <i>The account stays open.</i></li><li>Log in with the correct password. <i>The dashboard is displayed.</i></li></ol></details>
+        <details class="edge" data-checks="1"><summary><b>Edge</b>Failed logins from two devices count together</summary><ol><li>Enter a wrong password three times on a laptop. <i>The account stays open.</i></li><li>Enter a wrong password twice on a phone. <i>The account is locked on both devices.</i></li></ol></details>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap shot">
+  <div><h2>You decide what is good enough</h2>
+  <p>Every case sits next to the requirement it should check. Click any text with a dashed line to change it. Only the cases you accept can be exported, as CSV, Markdown or JSON.</p></div>
+  <img src="images/review.png" width="2040" height="1230" loading="lazy" alt="The Review page: a list of test cases on the left, one case with its actions and expected behavior in the middle, and the requirement it checks on the right.">
+</section>
+
+<section class="wrap shot">
+  <div><h2>See what nobody has tested yet</h2>
+  <p>Coverage lines up each requirement with each type of test. An empty box means there is no test, and you can add one from there.</p></div>
+  <img class="top-half" src="images/coverage.png" width="2040" height="1230" loading="lazy" alt="The Coverage page: a table with one row per requirement and one column per type of test. Empty boxes offer to add a test.">
+</section>
+
+<section class="data" id="data">
+  <div class="wrap">
+    <h2>You choose where your story goes</h2>
+    <p>There is no account and no tracking. Your cases are saved in one file on your computer. The app asks before it sends a story to an online model for the first time.</p>
+    <div class="table" tabindex="0" role="region" aria-label="AI models compared"><table>
+      <thead><tr><th scope="col">AI model</th><th scope="col">Cost</th><th scope="col">Where your story goes</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Local model with Ollama</th><td>Free</td><td>It stays on your computer, unless you pick one of Ollama's cloud models</td></tr>
+        <tr><th scope="row">Google Gemini</th><td>Free tier with limits</td><td>Google, which may use free-tier content to improve its products</td></tr>
+        <tr><th scope="row">Claude</th><td>Paid</td><td>Anthropic</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="wrap start" id="start">
+  <div><h2>Start it on your computer</h2>
+  <p>You need Python 3.11 or later, and Git for the first line. The app then opens in your browser, where you choose an AI model and can try a sample story.</p>
+  <p>On Windows, use <code>py -m venv .venv</code> and <code>.venv\Scripts\activate</code> instead of the third and fourth lines.</p></div>
+  <div class="code"><pre id="commands" tabindex="0" role="region" aria-label="Commands">git clone https://github.com/monikagacsi/test-case-generator.git
+cd test-case-generator
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m testgen</pre><button type="button" class="btn" id="copy">Copy commands</button></div>
+</section>
+
+<section class="wrap limits">
+  <h2>What it doesn't do</h2>
+  <ul>
+    <li>It doesn't replace a tester. AI drafts can be wrong or incomplete, so a person must check every case.</li>
+    <li>It doesn't run the tests. It writes them.</li>
+    <li>It isn't for teams sharing one queue. It is made for one person on one computer.</li>
+  </ul>
+</section>
+</main>
+<footer><div class="wrap"><p>Made by Monika Gacsi. Free to use under the <a href="https://github.com/monikagacsi/test-case-generator/blob/main/LICENSE">MIT licence</a>, without warranty.</p><p><a href="https://github.com/monikagacsi/test-case-generator/issues">Report a problem</a></p></div></footer>
+</body>
+</html>

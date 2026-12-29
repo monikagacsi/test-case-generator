@@ -1,3 +1,4 @@
+from pathlib import Path
 import stat
 
 import pytest
@@ -74,3 +75,10 @@ def test_the_app_knows_who_receives_a_story(settings):
     assert settings.destination("claude", "x") == "Anthropic"
     settings.path.write_text("OLLAMA_BASE_URL=http://gpu.example.com:11434\n")
     assert settings.destination("ollama", "phi4-mini") == "gpu.example.com"
+
+
+def test_this_version_has_release_notes():
+    from testgen import __version__
+
+    changelog = Path(__file__).parent.parent / "CHANGELOG.md"
+    assert f"## {__version__}" in changelog.read_text(encoding="utf-8").splitlines()

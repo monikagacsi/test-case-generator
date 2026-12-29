@@ -8,6 +8,7 @@ from threading import Timer
 
 import uvicorn
 
+from testgen import __version__
 from testgen.server import create_app
 from testgen.storage import DEFAULT_DATABASE_PATH
 
@@ -26,6 +27,7 @@ def _is_free(port: int) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m testgen", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--port", type=int, default=8321)
     parser.add_argument("--no-browser", action="store_true", help="don't open a browser window")
     parser.add_argument("--data", default=str(DEFAULT_DATABASE_PATH), help="where cases are saved")

@@ -4,6 +4,9 @@ import csv
 import re
 import socket
 import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
@@ -543,3 +546,55 @@ def test_home_banner_is_readable_on_a_phone(page, site):
     page.set_viewport_size({"width": 390, "height": 800})
     page.goto("/")
     assert page.locator(".hero h1").bounding_box()["width"] > 200
+
+
+# The project page in docs, which is published on its own
+
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture(scope="module")
+def docs():
+    folder = Path(__file__).parent.parent / "docs"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(folder)))
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture(params=[1280, 390])
+def project_page(browser, docs, request):
+    context = browser.new_context(viewport={"width": request.param, "height": 800},
+                                  reduced_motion="reduce")
+    opened = context.new_page()
+    missing = []
+    opened.on("response", lambda got: got.ok or missing.append(got.url))
+    opened.goto(docs, wait_until="load")
+    yield opened
+    assert missing == []
+    context.close()
+
+
+def test_project_page_has_no_barriers_and_fits(project_page):
+    for picture in project_page.locator("img").all():
+        picture.scroll_into_view_if_needed()
+        expect(picture).not_to_have_js_property("naturalWidth", 0)
+    for chosen in (None, "2"):
+        if chosen:
+            project_page.locator(f"[data-requirement='{chosen}']").click()
+        results = Axe().run(project_page)
+        assert results.violations_count == 0, results.generate_report()
+    width = project_page.evaluate("document.documentElement.scrollWidth")
+    assert width <= project_page.viewport_size["width"]
+
+
+def test_project_page_shows_what_checks_a_requirement(project_page):
+    button = project_page.locator("[data-requirement='3']")
+    button.click()
+    expect(project_page.locator("#found")).to_have_text("1 of 6 example cases checks this")
+    expect(project_page.locator(".cards details:not(.out)")).to_contain_text("resets the counter")
+    button.click()
+    expect(project_page.locator(".cards details:not(.out)")).to_have_count(6)
