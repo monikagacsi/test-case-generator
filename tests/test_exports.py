@@ -2,117 +2,93 @@ import csv
 import io
 import json
 
-from testgen.exports import export_csv, export_json, export_markdown
-from testgen.schema import (
-    ApiDetails,
-    Category,
-    ReviewItem,
-    Status,
-    TestCase as Case,
-)
+import pytest
+
+from conftest import make_case
+from testgen.exports import CSV_FIELDS, export_csv, export_csv_steps, export_json, export_markdown
+from testgen.schema import ApiDetails, ReviewItem, Status, StoryGroup
+
+GROUP = StoryGroup(id="SG-1", title="Zoë's story", source_ref="US-01", created_at="",
+                   criteria=["It locks", "It opens"])
 
 
-def _item(item_id: str, status: Status) -> ReviewItem:
-    return ReviewItem(
-        id=item_id,
-        status=status,
-        flags=["Possible duplicate | review"],
-        test_case=Case(
-            title="Create user with valid details",
-            category=Category.API,
-            priority="high",
-            source_ref="US-01",
-            preconditions=["Admin is signed in"],
-            steps=["Send a POST request", "Verify the response"],
-            test_data={"name": "Zoë", "email": "zoe@example.com"},
-            expected_results=[
-                "The server accepts the create-user request",
-                "The created user details are returned",
-            ],
-            api=ApiDetails(
-                method="POST",
-                path="/users",
-                request_body={"name": "Zoë"},
-                expected_status=201,
-            ),
-        ),
-    )
+def item(number, status=Status.ACCEPTED, edited=False, **changes):
+    return ReviewItem(id=f"TC-{number:03d}", status=status, manually_edited=edited,
+                      test_case=make_case(**{"criterion": 2, **changes}))
 
 
-def _items() -> list[ReviewItem]:
-    return [
-        _item("TC-001", Status.PENDING),
-        ReviewItem(
-            id="TC-002",
-            status=Status.ACCEPTED,
-            manually_edited=True,
-            flags=["Possible duplicate | review"],
-            test_case=_item("TC-002", Status.ACCEPTED).test_case,
-        ),
-        ReviewItem(
-            id="TC-003",
-            status=Status.PENDING,
-            manually_edited=True,
-            test_case=_item("TC-003", Status.PENDING).test_case,
-        ),
-        _item("TC-004", Status.REJECTED),
-    ]
+def rows(selection, export=export_csv):
+    text = export(selection)
+    assert text.startswith("\ufeff")
+    return list(csv.DictReader(io.StringIO(text[1:])))
 
 
-def test_json_export_includes_only_accepted_cases():
-    exported = json.loads(export_json(_items()))
-
-    assert [item["id"] for item in exported] == ["TC-002"]
-    assert [item["status"] for item in exported] == ["accepted"]
-    assert exported[0]["manually_edited"] is True
-    assert exported[0]["test_case"]["api"]["expected_status"] == 201
-    assert exported[0]["flags"] == ["Possible duplicate | review"]
+def test_csv_has_one_row_per_case_so_no_id_appears_twice():
+    found = rows([(GROUP, [item(1), item(2, Status.REJECTED), item(3)])])
+    assert [row["ID"] for row in found] == ["TC-001", "TC-003"]
+    assert found[0]["Action"].splitlines()[1] == "2. Submit the form"
+    assert found[0]["Expected behavior"].splitlines()[1] == "2. The dashboard is displayed"
 
 
-def test_csv_export_includes_only_approved_cases_and_round_trips_nested_fields():
-    reader = csv.DictReader(io.StringIO(export_csv(_items())))
-    rows = list(reader)
-
-    assert [row["id"] for row in rows] == ["TC-002"]
-    assert rows[0]["status"] == "accepted"
-    assert rows[0]["manually_edited"] == "True"
-    assert json.loads(rows[0]["steps"]) == [
-        "Send a POST request",
-        "Verify the response",
-    ]
-    assert json.loads(rows[0]["expected_results"]) == [
-        "The server accepts the create-user request",
-        "The created user details are returned",
-    ]
-    assert json.loads(rows[0]["test_data"]) == {
-        "name": "Zoë",
-        "email": "zoe@example.com",
-    }
-    assert json.loads(rows[0]["api"])["expected_status"] == 201
-    assert json.loads(rows[0]["flags"]) == ["Possible duplicate | review"]
+def test_a_single_step_is_not_numbered():
+    found = rows([(GROUP, [item(1, steps=["Log in"], expected_results=["The page opens"])])])
+    assert (found[0]["Action"], found[0]["Expected behavior"]) == ("Log in", "The page opens")
 
 
-def test_markdown_export_is_readable_and_escapes_table_delimiters():
-    exported = export_markdown(_items())
-
-    assert exported.startswith("# Approved test cases")
-    assert "## TC-002: Create user with valid details" in exported
-    assert "## TC-003: Create user with valid details" not in exported
-    assert "TC-001" not in exported
-    assert "TC-004" not in exported
-    assert "- Possible duplicate \\| review" in exported
-    assert "1. Send a POST request" in exported
-    assert "- **Manually edited:** Yes" in exported
-    assert "1. The server accepts the create-user request" in exported
-    assert "2. The created user details are returned" in exported
-    assert '"expected_status": 201' in exported
+def test_markdown_keeps_the_lines_of_test_data():
+    text = export_markdown([(GROUP, [item(1, test_data={"file": "email,role\na@b.c,Admin"})])])
+    assert "- file: email,role<br>a@b.c,Admin" in text
 
 
-def test_exports_handle_empty_approved_set():
-    items = [_item("TC-001", Status.PENDING), _item("TC-002", Status.REJECTED)]
+def test_csv_for_test_tools_has_one_row_per_step():
+    found = rows([(GROUP, [item(1, edited=True)])], export_csv_steps)
+    assert [row["Step"] for row in found] == ["1", "2"]
+    assert found[1]["Action"] == "Submit the form"
+    assert found[1]["Expected behavior"] == "The dashboard is displayed"
+    assert found[0]["Story"] == "Zoë's story"
+    assert found[0]["Requirement"] == "It opens"
+    assert found[0]["Test data"] == "attempts: 5"
+    assert found[0]["Edited by a person"] == "yes"
 
-    assert json.loads(export_json(items)) == []
-    assert list(csv.DictReader(io.StringIO(export_csv(items)))) == []
-    assert export_markdown(items) == (
-        "# Approved test cases\n\nNo accepted test cases.\n"
-    )
+
+def test_only_accepted_cases_are_exported():
+    mixed = [(GROUP, [item(1), item(2, Status.PENDING), item(3, Status.REJECTED)])]
+    assert {row["ID"] for row in rows(mixed)} == {"TC-001"}
+    assert [c["id"] for c in json.loads(export_json(mixed))[0]["test_cases"]] == ["TC-001"]
+    assert "TC-002" not in export_markdown(mixed) and "TC-003" not in export_markdown(mixed)
+
+
+@pytest.mark.parametrize("payload", ['=HYPERLINK("http://x")', "+1+1", "-2+3", "@SUM(A1)",
+                                     "  =1+1", "\t=1", "\r=1"])
+def test_spreadsheet_formulas_are_made_harmless(payload):
+    group = GROUP.model_copy(update={"title": payload, "criteria": ["a", payload]})
+    case = item(1, title=payload + " long", steps=[payload], expected_results=[payload + " long"],
+                preconditions=[payload], test_data={payload: "x"})
+    selection = [(group, [case])]
+    for row in rows(selection) + rows(selection, export_csv_steps):
+        for name in ("Story", "Title", "Action", "Expected behavior", "Preconditions",
+                     "Test data", "Requirement"):
+            assert row[name].startswith("'"), name
+
+
+def test_markdown_shows_text_and_not_markup():
+    text = export_markdown([(GROUP, [item(1, title="A | B <script> [x](y)", steps=["one\n# two"],
+                                          expected_results=["It is | fine"])])])
+    assert "A \\| B \\<script\\> \\[x\\](y)" in text
+    assert "| 1 | one \\# two | It is \\| fine |" in text
+    assert "**Checks:** It opens" in text
+
+
+def test_api_request_is_included():
+    api = ApiDetails(method="POST", path="/pets", expected_status=201)
+    selection = [(GROUP, [item(1, api=api)])]
+    assert rows(selection)[0]["Request"] == "POST /pets, expects 201"
+    assert "POST /pets, expects 201" in export_markdown(selection)
+    assert json.loads(export_json(selection))[0]["test_cases"][0]["api"]["expected_status"] == 201
+
+
+def test_nothing_accepted():
+    empty = [(GROUP, [item(1, Status.PENDING)])]
+    assert json.loads(export_json(empty)) == []
+    assert export_csv(empty)[1:].strip() == ",".join(CSV_FIELDS)
+    assert "No accepted test cases." in export_markdown(empty)

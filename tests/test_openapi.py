@@ -3,11 +3,7 @@ from pathlib import Path
 
 import pytest
 
-import testgen.generate as generator
-from testgen.generate import generate_for_openapi, generate_for_openapi_operation
-from testgen.openapi import load_openapi_file, parse_openapi
-from testgen.schema import Category, ReviewItem, TestCase as Case
-from testgen.storage import list_review_items
+from testgen.openapi import load_openapi_file, parse_openapi_document
 
 
 YAML_SPEC = """
@@ -63,11 +59,11 @@ components:
 
 
 def test_parse_openapi_yaml_extracts_operations_and_success_statuses():
-    operations = parse_openapi(YAML_SPEC)
+    operations = parse_openapi_document(YAML_SPEC).operations
 
     assert [operation.source_ref for operation in operations] == [
-        "API GET /pets/{petId}",
-        "API DELETE /pets/{petId}",
+        "GET /pets/{petId}",
+        "DELETE /pets/{petId}",
     ]
     assert operations[0].expected_status == 200
     assert operations[0].parameters[0]["name"] == "petId"
@@ -93,7 +89,7 @@ def test_parse_openapi_accepts_json_document():
         }
     )
 
-    operation = parse_openapi(spec)[0]
+    operation = parse_openapi_document(spec).operations[0]
 
     assert operation.method == "POST"
     assert operation.path == "/users"
@@ -105,7 +101,7 @@ def test_load_openapi_file_reads_utf8_yaml(tmp_path):
     spec_file = tmp_path / "pets.yaml"
     spec_file.write_text(YAML_SPEC, encoding="utf-8")
 
-    assert load_openapi_file(spec_file)[0].path == "/pets/{petId}"
+    assert load_openapi_file(spec_file).operations[0].path == "/pets/{petId}"
 
 
 def test_petstore_example_spec_loads_all_operations():
@@ -115,7 +111,7 @@ def test_petstore_example_spec_loads_all_operations():
         / "petstore_openapi.yaml"
     )
 
-    operations = load_openapi_file(spec_file)
+    operations = load_openapi_file(spec_file).operations
 
     assert len(operations) == 4
     assert [operation.expected_status for operation in operations] == [
@@ -135,7 +131,7 @@ def test_petstore_example_spec_loads_all_operations():
         ('{"openapi":"3.0.0","paths":{}}', "at least one path"),
         (
             '{"openapi":"3.0.0","paths":{"/x":{"get":{"responses":{"400":{"description":"Bad"}}}}}}',
-            "no 2xx response",
+            "documents a success response",
         ),
         (
             '{"openapi":"3.0.0","paths":{"/x":{"get":{"responses":{"200":{"$ref":"#/components/responses/Missing"}}}}}}',
@@ -145,100 +141,66 @@ def test_petstore_example_spec_loads_all_operations():
 )
 def test_parse_openapi_reports_invalid_spec(document, message):
     with pytest.raises(ValueError, match=message):
-        parse_openapi(document)
+        parse_openapi_document(document).operations
 
 
-def test_generation_uses_operation_contract_as_api_details():
-    operation = parse_openapi(YAML_SPEC)[0]
-    prompts = []
+MIXED_SPEC = """
+openapi: 3.0.3
+info: {title: Shop API, version: "1"}
+paths:
+  /items:
+    get:
+      responses: {"200": {description: Items}}
+  /login:
+    get:
+      responses: {"302": {description: Redirect to the identity provider}}
+  /legacy:
+    get:
+      responses: {default: {description: Anything}}
+"""
 
-    def fake_llm(prompt: str) -> str:
-        prompts.append(prompt)
-        return json.dumps(
+API_CASE = json.dumps(
+    {
+        "test_cases": [
             {
-                "test_cases": [
-                    {
-                        "title": "Retrieve pet by ID",
-                        "category": "functional",
-                        "source_ref": "ignored",
-                        "steps": ["Send a GET request", "Inspect the response"],
-                        "expected_result": "Pet details are returned",
-                        "api": {
-                            "method": "POST",
-                            "path": "/incorrect",
-                            "expected_status": 500,
-                        },
-                    }
-                ]
+                "title": "Endpoint returns the documented status",
+                "category": "api",
+                "source_ref": "ignored",
+                "steps": ["Send the request", "Read the response status"],
+                "expected_results": ["A response is received", "The status matches"],
             }
-        )
-
-    cases = generate_for_openapi_operation(operation, llm=fake_llm)
-
-    assert "GET /pets/{petId}" in prompts[0]
-    assert "petId" in prompts[0]
-    assert cases[0].category == Category.API
-    assert cases[0].source_ref == operation.source_ref
-    assert cases[0].api.method == "GET"
-    assert cases[0].api.path == "/pets/{petId}"
-    assert cases[0].api.request_body == operation.request_body
-    assert cases[0].api.expected_status == 200
+        ]
+    }
+)
 
 
-def test_generate_for_openapi_assigns_ids_and_flags_cases():
-    operation = parse_openapi(YAML_SPEC)[0]
-    response = json.dumps(
-        {
-            "test_cases": [
-                {
-                    "title": "Retrieve a pet",
-                    "category": "functional",
-                    "source_ref": "ignored",
-                    "steps": ["Send a GET request", "Inspect the response"],
-                    "expected_result": "Pet details are returned",
-                },
-                {
-                    "title": "Retrieve a pet",
-                    "category": "functional",
-                    "source_ref": "ignored",
-                    "steps": ["Send a GET request", "Inspect the response"],
-                    "expected_result": "Pet details are returned",
-                },
-            ]
-        }
-    )
+def test_documented_redirect_counts_as_the_expected_status():
+    operations = {item.path: item for item in parse_openapi_document(MIXED_SPEC).operations}
 
-    items = generate_for_openapi([operation], llm=lambda _: response)
-
-    assert [item.id for item in items] == ["TC-001", "TC-002"]
-    assert items[0].test_case.api.path == operation.path
-    assert items[1].flags[0].startswith("Possible duplicate of TC-001")
+    assert operations["/login"].expected_status == 302
 
 
-def test_openapi_cli_generates_and_persists_cases(tmp_path, monkeypatch, capsys):
-    operation = parse_openapi(YAML_SPEC)[0]
-    item = ReviewItem(
-        id="TC-001",
-        test_case=Case(
-            title="Retrieve a pet by ID",
-            category=Category.API,
-            source_ref=operation.source_ref,
-            steps=["Send a GET request", "Inspect the response"],
-            expected_result="Pet details are returned",
-        ),
-    )
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        generator.sys,
-        "argv",
-        ["testgen.generate", "--openapi", "pets.yaml"],
-    )
-    monkeypatch.setattr(generator, "load_openapi_file", lambda path: [operation])
-    monkeypatch.setattr(generator, "generate_for_openapi", lambda operations: [item])
+def test_operation_without_success_response_is_skipped_and_reported():
+    document = parse_openapi_document(MIXED_SPEC)
 
-    generator.main()
+    assert document.title == "Shop API"
+    assert [item.path for item in document.operations] == ["/items", "/login"]
+    assert document.skipped == ["GET /legacy"]
 
-    generated = json.loads((tmp_path / "output" / "generated.json").read_text())
-    assert generated[0]["test_case"]["source_ref"] == operation.source_ref
-    assert list_review_items()[0].test_case.category == Category.API
-    assert "1 API test cases saved" in capsys.readouterr().out
+
+def test_a_file_that_expands_itself_endlessly_is_refused_quickly():
+    levels = "\n".join(f"  l{n}: &l{n} [{', '.join([f'*l{n - 1}'] * 9)}]" for n in range(1, 10))
+    bomb = f"openapi: 3.0.0\nx:\n  l0: &l0 [a, a]\n{levels}\npaths: {{/x: {{}}}}"
+    with pytest.raises(ValueError, match="too large"):
+        parse_openapi_document(bomb)
+
+
+def test_schemas_that_refer_to_themselves_are_fine():
+    spec = {
+        "openapi": "3.0.0",
+        "paths": {"/tree": {"get": {"responses": {"200": {"content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Node"}}}}}}}},
+        "components": {"schemas": {"Node": {"type": "object", "properties": {
+            "children": {"type": "array", "items": {"$ref": "#/components/schemas/Node"}}}}}},
+    }
+    assert len(parse_openapi_document(json.dumps(spec)).operations) == 1

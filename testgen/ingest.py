@@ -12,43 +12,7 @@ NUMBERED = re.compile(r"^\s*\d+[.)]\s+(.*\S)\s*$")
 LEADING_NUM = re.compile(r"^\s*(\d+)[.)]\s*")
 RULE = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 MAX_STORY_TITLE_CHARS = 200
-MAX_STORY_TEXT_CHARS = 900
-MAX_IMPORTED_STORY_TEXT_CHARS = 10_000
-UNSAFE_STORY_PATTERNS = (
-    re.compile(
-        r"""(?:['"]\s*(?:OR|AND)\s+['"]?\w+['"]?\s*=\s*['"]?\w+|"""
-        r"""(?:\bOR\b|\bAND\b)\s+\d+\s*=\s*\d+)""",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bUNION\s+(?:ALL\s+)?SELECT\b", re.IGNORECASE),
-    re.compile(r"\b(?:DROP|TRUNCATE)\s+(?:TABLE|DATABASE)\b", re.IGNORECASE),
-    re.compile(r"\bDELETE\s+FROM\s+\w+", re.IGNORECASE),
-    re.compile(r"\bINSERT\s+INTO\s+\w+", re.IGNORECASE),
-    re.compile(r"\bUPDATE\s+\w+\s+SET\b", re.IGNORECASE),
-    re.compile(
-        r"""(?:;\s*--|/\*.*?\*/|['"]\s*(?:--|#|/\*)|['"]\s*;\s*--)""",
-        re.IGNORECASE,
-    ),
-    re.compile(r"<\s*(?:script|iframe|object|embed)\b", re.IGNORECASE),
-    re.compile(r"\bjavascript\s*:", re.IGNORECASE),
-    re.compile(r"\bon[a-z]+\s*=\s*['\"]?", re.IGNORECASE),
-    re.compile(r"\b(?:eval|exec|__import__)\s*\(", re.IGNORECASE),
-    re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+-rf\b", re.IGNORECASE),
-    re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash)\b", re.IGNORECASE),
-)
-UNSAFE_STORY_MESSAGE = (
-    "Story content contains a potentially executable code or injection pattern. "
-    "Remove the payload and describe the expected behavior in plain language."
-)
-
-
-def _validate_story_input(*values: str) -> None:
-    if any(
-        pattern.search(value)
-        for value in values
-        for pattern in UNSAFE_STORY_PATTERNS
-    ):
-        raise ValueError(UNSAFE_STORY_MESSAGE)
+MAX_STORY_TEXT_CHARS = 10_000
 
 
 class Story(BaseModel):
@@ -56,6 +20,65 @@ class Story(BaseModel):
     title: str = Field(min_length=1, max_length=MAX_STORY_TITLE_CHARS)
     text: str = Field(min_length=1)
     domain: str = Field(default="", max_length=MAX_STORY_TITLE_CHARS)
+
+    @property
+    def criteria(self) -> list[str]:
+        return extract_criteria(self.text)
+
+
+_CRITERIA_LABEL = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:#{1,6}\s+)?[*_]{0,2}acceptance criteria\s*:?\s*[*_]{0,2}\s*:?\s*(.*)$",
+    re.IGNORECASE,
+)
+_LIST_ITEM = re.compile(r"^(\s*)(?:[-*+•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*\S)\s*$")
+_STORY_SENTENCE = re.compile(r"^[*_]*(as an?|i want|so that|in order to)\b", re.IGNORECASE)
+MAX_CRITERIA = 40
+
+
+def _plain(text: str) -> str:
+    text = re.sub(r"(\*\*|__)(.+?)\1", r"\2", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_criteria(text: str) -> list[str]:
+    """Return the acceptance criteria in a story, or an empty list if none are clear."""
+    lines = text.splitlines()
+    label = next(((i, m) for i, l in enumerate(lines) if (m := _CRITERIA_LABEL.match(l))), None)
+    items: list[tuple[int, str]] = []
+    if label is not None:
+        index, match = label
+        if match.group(1).strip():
+            items.append((0, match.group(1).strip()))
+        for line in lines[index + 1:]:
+            if HEADING.match(line) or RULE.match(line):
+                break
+            if m := _LIST_ITEM.match(line):
+                items.append((len(m.group(1).expandtabs(4)), m.group(2)))
+            elif not line.strip():
+                continue
+            elif re.match(r"^\s*\*\*[^*]+:\*\*\s*$", line):
+                break  # another bold label starts a new section
+            elif items and line[:1].isspace():
+                items[-1] = (items[-1][0], f"{items[-1][1]} {line.strip()}")
+            else:
+                items.append((0, line.strip()))
+    else:
+        items = [
+            (len(m.group(1).expandtabs(4)), m.group(2))
+            for line in lines
+            if (m := _LIST_ITEM.match(line)) and not _STORY_SENTENCE.match(m.group(2))
+        ]
+        if len(items) < 2:
+            return []
+    # Nested bullets explain the one above them, so they are not separate criteria.
+    top = min((indent for indent, _ in items), default=0)
+    criteria: list[str] = []
+    for indent, value in items:
+        if indent > top + 1 and criteria:
+            criteria[-1] = f"{criteria[-1]} {_plain(value)}"
+        else:
+            criteria.append(_plain(value))
+    return criteria[:MAX_CRITERIA]
 
 
 # (heading text, body lines, domain)
@@ -135,13 +158,24 @@ def _labeled_user_story_block(text: str) -> Block | None:
         story_lines.append(stripped)
 
     story_sentence = " ".join(story_lines)
-    title = re.sub(r"\*\*(.*?)\*\*", r"\1", story_sentence).strip()
-    title = re.sub(r"\s+", " ", title)[:MAX_STORY_TITLE_CHARS].strip()
+    title = suggest_title(story_sentence)
     body = "\n".join(
         line for index, line in enumerate(lines)
         if index != label_index
     ).strip()
     return (title or "User Story", body.splitlines(), "")
+
+
+def _single_story_block(text: str) -> list[Block]:
+    """Keep one unlabelled story and its acceptance criteria together."""
+    if sum(bool(_CRITERIA_LABEL.match(l)) for l in text.splitlines()) != 1:
+        return []
+    lines = [l for l in text.splitlines() if l.strip()]
+    if _CRITERIA_LABEL.match(lines[0]):
+        return []
+    head = HEADING.match(lines[0])
+    title = _plain(head.group(2) if head else lines[0])[:MAX_STORY_TITLE_CHARS]
+    return [(title, lines[1:] if head else lines, "")]
 
 
 def parse_stories(text: str) -> list[Story]:
@@ -151,6 +185,7 @@ def parse_stories(text: str) -> list[Story]:
         _blocks_by_heading(lines)
         or _blocks_by_number(lines)
         or ([labeled_story] if labeled_story is not None else [])
+        or _single_story_block(text)
         or _blocks_by_paragraph(text)
     )
 
@@ -175,36 +210,44 @@ def parse_stories(text: str) -> list[Story]:
             title = (body or head)[:60]
         story_text = f"{title}\n{body}".strip()
         if len(story_text) > (
-            MAX_IMPORTED_STORY_TEXT_CHARS + MAX_STORY_TITLE_CHARS + 1
+            MAX_STORY_TEXT_CHARS + MAX_STORY_TITLE_CHARS + 1
         ):
             raise ValueError(
                 "Each Markdown user story must be "
-                f"{MAX_IMPORTED_STORY_TEXT_CHARS:,} characters or fewer."
+                f"{MAX_STORY_TEXT_CHARS:,} characters or fewer."
             )
-        _validate_story_input(title, body, domain)
         stories.append(
             Story(id=story_id, title=title, text=story_text, domain=domain)
         )
     return stories
 
 
+def suggest_title(text: str) -> str:
+    """Name a story from its "I want to ..." part, or else its first line."""
+    flat = _plain(re.sub(r"(?m)^\s*(?:[-*+]\s+|#{1,6}\s+)", "", text.split("Acceptance")[0]))
+    want = re.search(r"\bI want (?:to )?(.+?)(?:,?\s*so that\b|[.]|$)", flat, re.IGNORECASE)
+    first = next((_plain(l.lstrip("#*- ")) for l in text.splitlines() if l.strip()), "")
+    title = (want.group(1) if want else first).strip(" ,.*")
+    title = title[:1].upper() + title[1:]
+    if len(title) > 80:
+        title = title[:80].rsplit(" ", 1)[0] + "…"
+    return title
+
+
 def story_from_text(title: str, text: str) -> Story:
     """Create one uniquely identified story from user-provided text."""
-    normalized_title = title.strip()
     normalized_text = text.strip()
-    if not normalized_title:
-        raise ValueError("A user story title is required.")
+    normalized_title = title.strip() or suggest_title(normalized_text)
     if not normalized_text:
         raise ValueError("User story text cannot be empty.")
     if len(normalized_text) > MAX_STORY_TEXT_CHARS:
         raise ValueError(
             f"User story text must be {MAX_STORY_TEXT_CHARS:,} characters or fewer."
         )
-    _validate_story_input(normalized_title, normalized_text)
     return Story(
         id=f"US-TEXT-{uuid4().hex[:8]}",
-        title=normalized_title,
-        text=f"{normalized_title}\n{normalized_text}",
+        title=normalized_title[:MAX_STORY_TITLE_CHARS],
+        text=normalized_text,
     )
 
 

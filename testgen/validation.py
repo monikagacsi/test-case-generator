@@ -5,6 +5,7 @@ from rapidfuzz import fuzz
 from testgen.schema import Category, ReviewItem
 
 DUPLICATE_SIMILARITY_THRESHOLD = 0.85
+GENERATED_FLAG_PREFIXES = ("Possible duplicate of ", "Low value: ")
 
 _NON_WORD = re.compile(r"[^a-z0-9]+")
 _VAGUE_EXPECTED_RESULTS = (
@@ -67,6 +68,15 @@ def _has_concrete_test_data(value: object) -> bool:
     return value is not None
 
 
+def _is_vague(result: str) -> bool:
+    """True when nothing concrete is left besides a phrase like "works correctly"."""
+    for phrase in _VAGUE_EXPECTED_RESULTS:
+        before, found, after = f" {result} ".partition(f" {phrase} ")
+        if found and len(before.split()) + len(after.split()) < 6:
+            return True
+    return False
+
+
 def _low_value_flags(item: ReviewItem) -> list[str]:
     case = item.test_case
     flags: list[str] = []
@@ -75,19 +85,15 @@ def _low_value_flags(item: ReviewItem) -> list[str]:
         flags.append("Low value: title is too generic")
 
     expected = [_normalize(result) for result in case.expected_results]
-    if any(
-        phrase in result
-        for result in expected
-        for phrase in _VAGUE_EXPECTED_RESULTS
-    ):
+    if any(_is_vague(result) for result in expected):
         flags.append("Low value: expected result is vague")
 
     meaningful_steps = [
         step for step in case.steps
         if len(_normalize(step).split()) >= 2 and _normalize(step) not in _VAGUE_STEPS
     ]
-    if len(meaningful_steps) < 2:
-        flags.append("Low value: fewer than 2 meaningful steps")
+    if not meaningful_steps:
+        flags.append("Low value: no meaningful steps")
 
     if (
         case.category == Category.BOUNDARY
@@ -96,6 +102,24 @@ def _low_value_flags(item: ReviewItem) -> list[str]:
         flags.append("Low value: boundary test has no concrete test data")
 
     return flags
+
+
+def refresh_flags(items: list[ReviewItem]) -> list[ReviewItem]:
+    """Recalculate generated flags, keeping any flag this module did not create."""
+    return flag_test_cases(
+        [
+            item.model_copy(
+                update={
+                    "flags": [
+                        flag
+                        for flag in item.flags
+                        if not flag.startswith(GENERATED_FLAG_PREFIXES)
+                    ]
+                }
+            )
+            for item in items
+        ]
+    )
 
 
 def flag_test_cases(items: list[ReviewItem]) -> list[ReviewItem]:

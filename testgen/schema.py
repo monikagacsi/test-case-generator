@@ -40,6 +40,9 @@ class TestCase(BaseModel):
     expected_results: list[str] = Field(min_length=1)
     test_data: Optional[dict] = None
     api: Optional[ApiDetails] = None
+    criterion: Optional[int] = Field(
+        default=None, ge=1, description="1-based number of the requirement this checks"
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -75,17 +78,19 @@ class StoryGroup(BaseModel):
     source_ref: str
     story_text: str = ""
     domain: str = ""
+    kind: str = "story"
+    origin: str = ""
+    model: str = ""
+    criteria: list[str] = Field(default_factory=list)
     created_at: str
+    exported_at: Optional[str] = None
+    deleted_at: Optional[str] = None
     case_count: int = 0
     accepted_count: int = 0
     pending_count: int = 0
     rejected_count: int = 0
     manually_edited_count: int = 0
-
-
-class TestCaseSet(BaseModel):
-    """What we ask the LLM to return: a list of test cases."""
-    test_cases: list[TestCase]
+    unexported_count: int = 0
 
 
 class ReviewItem(BaseModel):
@@ -96,6 +101,10 @@ class ReviewItem(BaseModel):
     manually_edited: bool = False
     group_id: Optional[str] = None
     flags: list[str] = Field(default_factory=list)
+    created_at: Optional[str] = None
+    edited_at: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    exported_at: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod

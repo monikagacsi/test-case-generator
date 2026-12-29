@@ -1,388 +1,281 @@
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
-from testgen.schema import Category, ReviewItem, Status, TestCase as Case
-from testgen.ingest import Story
-from testgen.storage import (
-    accept_review_item,
-    delete_review_item,
-    edit_review_item,
-    list_review_items,
-    list_story_groups,
-    reject_review_item,
-    rename_story_group,
-    save_review_items,
-    save_story_group,
-    delete_story_group,
-)
+from conftest import make_case
+from testgen.schema import Category, Status
+from testgen.storage import BackupError, Store
 
 
-def _item(item_id: str, category: Category, status: Status = Status.PENDING):
-    return ReviewItem(
-        id=item_id,
-        status=status,
-        flags=["Needs review"],
-        test_case=Case(
-            title="Login with valid credentials",
-            category=category,
-            source_ref="US-01",
-            steps=["Open login", "Submit valid credentials"],
-            expected_results=[
-                "The login page is displayed",
-                "The account dashboard is displayed",
-            ],
-            test_data={"username": "sam@example.com"},
-        ),
+def ids(store, group=None):
+    return [item.id for item in store.cases(group)]
+
+
+def test_cases_are_saved_with_every_field_and_a_date(store, group):
+    first = store.cases(group)[0]
+    assert first.id == "TC-001"
+    assert first.test_case == make_case("First case")
+    assert first.status == Status.PENDING
+    assert first.created_at
+    assert first.edited_at is first.reviewed_at is first.exported_at is None
+
+
+def test_saved_cases_are_still_there_when_the_app_starts_again(store, group):
+    assert ids(Store(store.path)) == ["TC-001", "TC-002"]
+
+
+def test_ids_never_repeat_even_after_everything_is_erased_from_the_bin(store, group):
+    store.delete_group(group)
+    store.erase_group(group)
+    other = store.create_group(title="New", source_ref="US-02")
+    assert store.add_cases(other, [make_case()])[0].id == "TC-003"
+
+
+def test_story_counts_follow_the_review(store, group):
+    store.set_status("TC-001", Status.ACCEPTED)
+    store.set_status("TC-002", Status.REJECTED)
+    found = store.group(group)
+    assert (found.case_count, found.accepted_count, found.pending_count, found.rejected_count) == (
+        2, 1, 0, 1,
     )
+    assert found.unexported_count == 1
 
 
-def test_save_and_load_review_items_persists_all_fields(tmp_path):
-    database = tmp_path / "nested" / "review.sqlite3"
-    original = _item("temporary-id", Category.FUNCTIONAL)
-
-    saved = save_review_items([original], database)
-
-    assert saved[0].id == "TC-001"
-    assert list_review_items(database) == saved
-
-
-def test_story_group_saves_metadata_and_aggregated_counts(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    story = Story(
-        id="US-01",
-        title="Login",
-        text="As a user, I want to log in.",
-        domain="Authentication",
-    )
-    items = [
-        _item("TC-001", Category.FUNCTIONAL, Status.ACCEPTED),
-        _item("TC-002", Category.FUNCTIONAL, Status.PENDING),
-    ]
-
-    saved = save_story_group(story, items, database)
-    groups = list_story_groups(database)
-
-    assert len(groups) == 1
-    assert groups[0].title == story.title
-    assert groups[0].source_ref == story.id
-    assert groups[0].story_text == story.text
-    assert groups[0].case_count == 2
-    assert groups[0].accepted_count == 1
-    assert groups[0].pending_count == 1
-    assert {item.group_id for item in saved} == {groups[0].id}
-    assert list_review_items(database, group_id=groups[0].id) == saved
-
-
-def test_story_groups_are_distinct_even_when_the_story_reference_repeats(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    story = Story(id="US-01", title="Login", text="Login story")
-
-    first = save_story_group(story, [_item("TC-001", Category.FUNCTIONAL)], database)
-    second = save_story_group(story, [_item("TC-001", Category.FUNCTIONAL)], database)
-
-    assert first[0].group_id != second[0].group_id
-    assert len(list_story_groups(database)) == 2
-
-
-def test_story_group_title_can_be_renamed(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    story = Story(id="US-01", title="Long story text", text="Story body")
-    saved = save_story_group(story, [_item("TC-001", Category.FUNCTIONAL)], database)
-
-    rename_story_group(saved[0].group_id, "  round-up-savings · Guest checkout  ", database)
-
-    assert list_story_groups(database)[0].title == "round-up-savings · Guest checkout"
-
-
-def test_renaming_story_group_rejects_empty_title(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    story = Story(id="US-01", title="Login", text="Login story")
-    saved = save_story_group(story, [_item("TC-001", Category.FUNCTIONAL)], database)
-
-    with pytest.raises(ValueError, match="cannot be empty"):
-        rename_story_group(saved[0].group_id, "  ", database)
-
-
-def test_deleting_group_removes_all_cases_including_accepted(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    story = Story(id="US-01", title="Login", text="Login story")
-    saved = save_story_group(
-        story,
-        [
-            _item("TC-001", Category.FUNCTIONAL, Status.ACCEPTED),
-            _item("TC-002", Category.FUNCTIONAL, Status.PENDING),
-        ],
-        database,
-    )
-
-    deleted_count = delete_story_group(saved[0].group_id, database)
-
-    assert deleted_count == 2
-    assert list_review_items(database) == []
-    assert list_story_groups(database) == []
-    assert save_review_items(
-        [_item("temporary-id", Category.FUNCTIONAL)], database
-    )[0].id == "TC-001"
-
-
-def test_deleting_group_works_after_legacy_foreign_key_migration(tmp_path):
-    import json
-    import sqlite3
-
-    database = tmp_path / "legacy-review.sqlite3"
-    story = Story(id="US-01", title="Login", text="Login story")
-    case = _item("temporary-id", Category.FUNCTIONAL, Status.ACCEPTED).test_case
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            CREATE TABLE review_items (
-                database_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                status TEXT NOT NULL,
-                category TEXT NOT NULL,
-                source_ref TEXT NOT NULL,
-                test_case_json TEXT NOT NULL,
-                flags_json TEXT NOT NULL
-            )
-            """
-        )
-        connection.execute(
-            """
-            INSERT INTO review_items (
-                status, category, source_ref, test_case_json, flags_json
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                Status.ACCEPTED.value,
-                case.category.value,
-                story.id,
-                case.model_dump_json(),
-                json.dumps([]),
-            ),
-        )
-
-    migrated_item = list_review_items(database)[0]
-    assert migrated_item.group_id is not None
-
-    deleted_count = delete_story_group(migrated_item.group_id, database)
-
-    assert deleted_count == 1
-    assert list_review_items(database) == []
-    assert list_story_groups(database) == []
-
-
-def test_persisted_ids_are_unique_across_generation_runs(tmp_path):
-    database = tmp_path / "review.sqlite3"
-
-    first = save_review_items([_item("TC-001", Category.FUNCTIONAL)], database)
-    second = save_review_items([_item("TC-001", Category.API)], database)
-
-    assert first[0].id == "TC-001"
-    assert second[0].id == "TC-002"
-    assert [item.id for item in list_review_items(database)] == ["TC-001", "TC-002"]
-
-
-def test_duplicate_flags_are_remapped_to_persisted_ids(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    save_review_items([_item("TC-001", Category.FUNCTIONAL)], database)
-    batch = [
-        _item("TC-001", Category.FUNCTIONAL),
-        _item("TC-002", Category.FUNCTIONAL).model_copy(
-            update={"flags": ["Possible duplicate of TC-001 (1.00 similarity)"]}
-        ),
-    ]
-
-    saved = save_review_items(batch, database)
-
-    assert saved[0].id == "TC-002"
-    assert saved[1].id == "TC-003"
-    assert saved[1].flags == ["Possible duplicate of TC-002 (1.00 similarity)"]
-    assert list_review_items(database)[-1].flags == saved[1].flags
-
-
-def test_list_review_items_filters_by_status_and_category(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    save_review_items(
-        [
-            _item("TC-001", Category.FUNCTIONAL, Status.ACCEPTED),
-            _item("TC-002", Category.API, Status.PENDING),
-            _item("TC-003", Category.API, Status.ACCEPTED),
-        ],
-        database,
-    )
-
-    filtered = list_review_items(
-        database,
-        status=Status.ACCEPTED,
-        category=Category.API,
-    )
-
-    assert [item.id for item in filtered] == ["TC-003"]
-
-
-def test_listing_an_uninitialized_database_returns_empty_list(tmp_path):
-    database = tmp_path / "review.sqlite3"
-
-    assert list_review_items(database) == []
-    assert database.exists()
-
-
-def test_accept_and_reject_statuses_persist(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items(
-        [
-            _item("TC-001", Category.FUNCTIONAL),
-            _item("TC-002", Category.API),
-        ],
-        database,
-    )
-
-    accepted = accept_review_item(saved[0].id, database)
-    rejected = reject_review_item(saved[1].id, database)
-
-    assert accepted.status == Status.ACCEPTED
-    assert rejected.status == Status.REJECTED
-    assert [item.status for item in list_review_items(database)] == [
-        Status.ACCEPTED,
-        Status.REJECTED,
-    ]
-
-
-@pytest.mark.parametrize("status", [Status.PENDING, Status.REJECTED])
-def test_delete_removes_pending_or_rejected_item(tmp_path, status):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items(
-        [_item("TC-001", Category.FUNCTIONAL, status)],
-        database,
-    )
-
-    delete_review_item(saved[0].id, database)
-
-    assert list_review_items(database) == []
-    assert save_review_items(
-        [_item("temporary-id", Category.FUNCTIONAL)], database
-    )[0].id == "TC-001"
-
-
-def test_delete_rejects_accepted_item(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items(
-        [_item("TC-001", Category.FUNCTIONAL, Status.ACCEPTED)],
-        database,
-    )
-
-    with pytest.raises(ValueError, match="cannot be deleted"):
-        delete_review_item(saved[0].id, database)
-
-    assert list_review_items(database) == saved
-
-
-def test_edit_replaces_case_sets_pending_and_marks_manually_edited(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items([_item("TC-001", Category.FUNCTIONAL)], database)
-    updated_case = Case(
-        title="Login rejects incorrect password",
-        category=Category.NEGATIVE,
-        source_ref="US-02",
-        steps=["Open the login page", "Submit an incorrect password"],
-        expected_results=[
-            "The login page is displayed",
-            "An authentication error is displayed",
-        ],
-    )
-
-    edited = edit_review_item(saved[0].id, updated_case, database)
-
+def test_editing_marks_the_case_and_sends_it_back_to_review(store, group):
+    store.set_status("TC-001", Status.ACCEPTED)
+    store.mark_exported(["TC-001"])
+    edited = store.edit_case("TC-001", make_case("A better title"))
+    assert edited.test_case.title == "A better title"
     assert edited.status == Status.PENDING
-    assert edited.manually_edited is True
-    assert edited.test_case == updated_case
-    assert edited.flags == ["Needs review"]
-    assert list_review_items(database) == [edited]
+    assert edited.manually_edited and edited.edited_at
+    assert edited.exported_at is None
 
 
-def test_editing_accepted_case_returns_it_to_pending(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items(
-        [_item("TC-001", Category.FUNCTIONAL, Status.ACCEPTED)],
-        database,
-    )
-
-    edited = edit_review_item(saved[0].id, saved[0].test_case, database)
-
-    assert edited.status == Status.PENDING
-    assert edited.manually_edited is True
+def test_saving_without_changes_is_not_an_edit(store, group):
+    store.set_status("TC-001", Status.ACCEPTED)
+    unchanged = store.edit_case("TC-001", make_case("First case"))
+    assert unchanged.status == Status.ACCEPTED
+    assert not unchanged.manually_edited
 
 
-def test_accepting_manually_edited_pending_case_keeps_marker(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    saved = save_review_items([_item("TC-001", Category.FUNCTIONAL)], database)
-    edited = edit_review_item(saved[0].id, saved[0].test_case, database)
+def test_undo_steps_back_through_every_change(store, group):
+    store.edit_case("TC-001", make_case("Changed title"))
+    store.set_status("TC-001", Status.ACCEPTED)
+    assert store.undo("TC-001").status == Status.PENDING
+    original = store.undo("TC-001")
+    assert original.test_case.title == "First case"
+    assert not original.manually_edited
+    with pytest.raises(ValueError, match="nothing to undo"):
+        store.undo("TC-001")
 
-    accepted = accept_review_item(edited.id, database)
 
-    assert accepted.status == Status.ACCEPTED
-    assert accepted.manually_edited is True
+def test_undo_brings_back_a_deleted_case(store, group):
+    store.delete_case("TC-001")
+    assert ids(store) == ["TC-002"]
+    store.undo("TC-001")
+    assert ids(store) == ["TC-001", "TC-002"]
 
 
-def test_legacy_edited_database_rows_migrate_to_pending_marker(tmp_path):
-    import json
-    import sqlite3
+def test_requirement_can_be_corrected_without_reviewing_again(store, group):
+    store.set_status("TC-001", Status.ACCEPTED)
+    changed = store.set_criterion("TC-001", 3)
+    assert changed.test_case.criterion == 3
+    assert changed.status == Status.ACCEPTED
+    assert not changed.manually_edited
+    assert store.set_criterion("TC-001", None).test_case.criterion is None
+    with pytest.raises(ValueError):
+        store.set_criterion("TC-001", 4)
 
-    database = tmp_path / "legacy.sqlite3"
-    test_case = _item("temporary-id", Category.FUNCTIONAL).test_case
-    with sqlite3.connect(database) as connection:
+
+def test_deleted_story_leaves_the_library_and_can_come_back(store, group):
+    store.delete_group(group)
+    assert store.groups() == [] and store.cases() == []
+    assert [g.id for g in store.groups(deleted=True)] == [group]
+    store.restore_group(group)
+    assert ids(store, group) == ["TC-001", "TC-002"]
+
+
+def test_only_things_the_user_deleted_expire_and_only_after_30_days(store, group):
+    keep = store.create_group(title="Keep", source_ref="US-02")
+    store.add_cases(keep, [make_case("Kept on purpose"), make_case("Removed on purpose")])
+    store.delete_group(group)
+    store.delete_case("TC-004")
+    now = datetime.now(timezone.utc)
+    assert store.erase_expired(now + timedelta(days=29)) == 0
+    assert store.erase_expired(now + timedelta(days=31)) > 0
+    assert store.groups(deleted=True) == [] and store.deleted_cases() == []
+    assert ids(store) == ["TC-003"]
+    assert store.erase_expired(now + timedelta(days=5000)) == 0
+
+
+def test_only_deleted_items_can_be_erased(store, group):
+    for erase, name in ((store.erase_group, group), (store.erase_case, "TC-001")):
+        with pytest.raises(KeyError):
+            erase(name)
+    assert len(ids(store)) == 2
+
+
+def test_erase_everything_leaves_no_text_in_the_file(store, group):
+    store.backup()
+    store._copy_to_backups("before-restore")
+    store.erase_everything()
+    assert store.groups() == [] and store.get_meta("last_backup_at") is None
+    assert not store.backup_folder.exists()
+    assert b"wrong passwords" not in store.path.read_bytes()
+
+
+def test_flags_follow_edits_deletes_and_undo(store, group):
+    store.add_cases(group, [make_case("First case")])
+    copy = lambda: next(i for i in store.cases(group) if i.id == "TC-003")
+    assert "duplicate of TC-001" in copy().flags[0]
+    store.delete_case("TC-001")
+    assert copy().flags == []
+    store.undo("TC-001")
+    assert copy().flags
+    store.edit_case("TC-001", make_case("Nothing alike", steps=["Go home"],
+                                        expected_results=["The home page opens"]))
+    assert copy().flags == []
+
+
+@pytest.mark.parametrize("name", ["TC-999", "TC-", "1", "TC-1 OR 1=1", "TC-²"])
+def test_unknown_cases_are_reported(store, group, name):
+    with pytest.raises(KeyError):
+        store.set_status(name, Status.ACCEPTED)
+
+
+def test_renaming_a_story(store, group):
+    store.rename_group(group, "  Account   lockout ")
+    assert store.group(group).title == "Account lockout"
+    for bad in ("   ", "x" * 201):
+        with pytest.raises(ValueError):
+            store.rename_group(group, bad)
+
+
+# Backups
+
+
+def test_backup_restores_everything_and_sets_the_current_data_aside(store, group):
+    store.set_status("TC-001", Status.ACCEPTED)
+    content = store.backup()
+    assert store.get_meta("last_backup_at")
+    store.delete_group(group)
+    store.restore_backup(content)
+    assert store.cases(group)[0].status == Status.ACCEPTED
+    assert len(list(store.backup_folder.glob("before-restore-*.sqlite3"))) == 1
+
+
+def _database(tmp_path, *statements) -> bytes:
+    path = tmp_path / "other.sqlite3"
+    with closing(sqlite3.connect(path)) as connection:
+        for statement in statements:
+            connection.execute(statement)
+        connection.commit()
+    return path.read_bytes()
+
+
+def test_other_files_are_refused_and_change_nothing(store, group, tmp_path):
+    good = store.backup()
+    bad = [
+        b"", b"hello", b"SQLite format 3\x00broken", good[: len(good) // 2],
+        _database(tmp_path, "CREATE TABLE notes (text TEXT)"),
+    ]
+    for content in bad:
+        with pytest.raises(BackupError):
+            store.restore_backup(content)
+    assert ids(store) == ["TC-001", "TC-002"]
+
+
+def test_backup_with_a_hidden_trigger_is_refused(store, group, tmp_path):
+    path = tmp_path / "evil.sqlite3"
+    path.write_bytes(store.backup())
+    with closing(sqlite3.connect(path)) as connection:
         connection.execute(
-            """
-            CREATE TABLE review_items (
-                database_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                status TEXT NOT NULL,
-                category TEXT NOT NULL,
-                source_ref TEXT NOT NULL,
-                test_case_json TEXT NOT NULL,
-                flags_json TEXT NOT NULL
+            "CREATE TRIGGER t AFTER INSERT ON history BEGIN DELETE FROM review_items; END"
+        )
+        connection.commit()
+    with pytest.raises(BackupError):
+        store.restore_backup(path.read_bytes())
+
+
+# Upgrading a database made by the first version of the app
+
+CASE = make_case("Kept from before").model_dump_json(exclude={"criterion"})
+
+
+def _old_database(path, *, grouped: bool):
+    with closing(sqlite3.connect(path)) as connection:
+        extra = (
+            ", manually_edited INTEGER NOT NULL DEFAULT 0, story_group_id TEXT" if grouped else ""
+        )
+        connection.execute(
+            "CREATE TABLE review_items (database_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "status TEXT NOT NULL, category TEXT NOT NULL, source_ref TEXT NOT NULL, "
+            f"test_case_json TEXT NOT NULL, flags_json TEXT NOT NULL{extra})"
+        )
+        rows = [("accepted", "functional", "US-01"), ("edited", "negative", "US-01"),
+                ("pending", "api", "API GET /pets"), ("pending", "api", "API POST /pets")]
+        for status, category, source in rows:
+            connection.execute(
+                "INSERT INTO review_items (status, category, source_ref, test_case_json, "
+                "flags_json) VALUES (?, ?, ?, ?, '[]')", (status, category, source, CASE),
             )
-            """
-        )
-        connection.execute(
-            """
-            INSERT INTO review_items (
-                status, category, source_ref, test_case_json, flags_json
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                "edited",
-                test_case.category.value,
-                test_case.source_ref,
-                test_case.model_dump_json(),
-                json.dumps([]),
-            ),
-        )
-
-    migrated = list_review_items(database)
-
-    assert len(migrated) == 1
-    assert migrated[0].status == Status.PENDING
-    assert migrated[0].manually_edited is True
+        if grouped:
+            connection.execute(
+                "CREATE TABLE story_groups (id TEXT PRIMARY KEY, title TEXT NOT NULL, source_ref "
+                "TEXT NOT NULL, story_text TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL "
+                "DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            connection.execute(
+                "INSERT INTO story_groups VALUES ('SG-1', 'Login', 'US-01', "
+                "'Story\nAcceptance Criteria:\n- It locks\n- It opens', '', '2026-10-07 22:17:19')"
+            )
+            connection.execute(
+                "UPDATE review_items SET story_group_id = 'SG-1' WHERE category != 'api'"
+            )
+        connection.commit()
 
 
-@pytest.mark.parametrize(
-    ("operation", "item_id", "error"),
-    [
-        (accept_review_item, "not-an-id", ValueError),
-        (reject_review_item, "TC-999", KeyError),
-        (delete_review_item, "TC-999", KeyError),
-    ],
-)
-def test_status_updates_report_invalid_or_missing_items(
-    tmp_path, operation, item_id, error
-):
-    database = tmp_path / "review.sqlite3"
+@pytest.mark.parametrize("grouped", [False, True])
+def test_old_database_opens_with_every_case_intact(tmp_path, grouped):
+    path = tmp_path / "old.sqlite3"
+    _old_database(path, grouped=grouped)
+    store = Store(path)
+    cases = store.cases()
+    assert [c.id for c in cases] == ["TC-001", "TC-002", "TC-003", "TC-004"]
+    assert [c.status.value for c in cases] == ["accepted", "pending", "pending", "pending"]
+    assert cases[1].manually_edited
+    assert all(c.test_case.title == "Kept from before" and c.created_at for c in cases)
+    titles = {g.title: g for g in store.groups()}
+    assert titles["Earlier API cases"].case_count == 2
+    assert titles["Earlier API cases"].kind == "api"
+    if grouped:
+        assert titles["Login"].criteria == ["It locks", "It opens"]
+        assert cases[0].created_at == "2026-10-07 22:17:19"
 
-    with pytest.raises(error):
-        operation(item_id, database)
+
+def test_a_copy_is_kept_before_upgrading_and_only_once(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    _old_database(path, grouped=True)
+    before = path.read_bytes()
+    store = Store(path)
+    Store(path)
+    copies = list(store.backup_folder.glob("before-upgrade-*.sqlite3"))
+    assert len(copies) == 1
+    with closing(sqlite3.connect(copies[0])) as copy, closing(sqlite3.connect(":memory:")) as old:
+        old.deserialize(before)
+        query = "SELECT * FROM review_items"
+        assert copy.execute(query).fetchall() == old.execute(query).fetchall()
 
 
-def test_editing_missing_item_reports_not_found(tmp_path):
-    database = tmp_path / "review.sqlite3"
-    test_case = _item("TC-001", Category.FUNCTIONAL).test_case
+def test_data_from_a_newer_version_is_left_alone(store):
+    with closing(sqlite3.connect(store.path)) as connection:
+        connection.execute("PRAGMA user_version = 99")
+    with pytest.raises(RuntimeError, match="newer version"):
+        Store(store.path)
 
-    with pytest.raises(KeyError, match="TC-999"):
-        edit_review_item("TC-999", test_case, database)
+
+def test_category_change_is_saved(store, group):
+    store.edit_case("TC-001", make_case("First case", category=Category.EDGE))
+    assert store.case("TC-001").test_case.category == Category.EDGE

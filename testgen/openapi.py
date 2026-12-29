@@ -5,6 +5,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
+from testgen.ingest import MAX_STORY_TITLE_CHARS
+
 
 class OpenAPIOperation(BaseModel):
     source_ref: str
@@ -31,7 +33,17 @@ class OpenAPIOperation(BaseModel):
         }
 
 
+class OpenAPIDocument(BaseModel):
+    title: str
+    operations: list[OpenAPIOperation]
+    skipped: list[str] = Field(default_factory=list)
+
+
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+
+
+MAX_OPERATION_NODES = 5_000
+MAX_DOCUMENT_NODES = 200_000
 
 
 class _OpenAPILoader(yaml.SafeLoader):
@@ -53,20 +65,29 @@ _OpenAPILoader.add_implicit_resolver(
 )
 
 
-def _success_status(responses: object, source_ref: str) -> int:
+def _success_status(responses: object) -> int | None:
+    """Return the lowest documented 2xx status, else a documented redirect."""
     if not isinstance(responses, dict):
-        raise ValueError(f"{source_ref}: OpenAPI operation must define responses.")
-    success_codes = sorted(
-        int(code)
-        for code in responses
-        if str(code).isdigit() and 200 <= int(code) < 300
-    )
-    if not success_codes:
-        raise ValueError(
-            f"{source_ref}: no 2xx response is defined; cannot infer an expected "
-            "success status."
-        )
-    return success_codes[0]
+        return None
+    codes = sorted(int(code) for code in responses if str(code).isdigit())
+    for low, high in ((200, 300), (300, 400)):
+        for code in codes:
+            if low <= code < high:
+                return code
+    return None
+
+
+def _node_count(value: Any, limit: int) -> int:
+    """Count nodes with repeats included, stopping once past the limit."""
+    count, waiting = 0, [value]
+    while waiting and count <= limit:
+        node = waiting.pop()
+        count += 1
+        if isinstance(node, dict):
+            waiting.extend(node.values())
+        elif isinstance(node, list):
+            waiting.extend(node)
+    return count
 
 
 def _resolve_local_refs(
@@ -121,13 +142,15 @@ def _resolve_local_refs(
     }
 
 
-def parse_openapi(text: str) -> list[OpenAPIOperation]:
-    """Parse OpenAPI 3 YAML or JSON into one operation per supported HTTP endpoint."""
+def parse_openapi_document(text: str) -> OpenAPIDocument:
+    """Parse a specification, listing operations that have no success response."""
     try:
         document = yaml.load(text, Loader=_OpenAPILoader)
     except yaml.YAMLError as error:
         raise ValueError(f"Invalid OpenAPI YAML/JSON: {error}") from error
 
+    if _node_count(document, MAX_DOCUMENT_NODES) > MAX_DOCUMENT_NODES:
+        raise ValueError("This OpenAPI file is too large or repeats itself too much to read.")
     if not isinstance(document, dict):
         raise ValueError("OpenAPI document must be a mapping/object.")
     version = document.get("openapi")
@@ -139,6 +162,7 @@ def parse_openapi(text: str) -> list[OpenAPIOperation]:
         raise ValueError("OpenAPI document must define at least one path.")
 
     operations: list[OpenAPIOperation] = []
+    skipped: list[str] = []
     for path, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
@@ -150,9 +174,12 @@ def parse_openapi(text: str) -> list[OpenAPIOperation]:
             if method.lower() not in HTTP_METHODS or not isinstance(operation, dict):
                 continue
             operation = _resolve_local_refs(operation, document)
+            if _node_count(operation, MAX_OPERATION_NODES) > MAX_OPERATION_NODES:
+                skipped.append(f"{method.upper()} {path}")
+                continue
 
             normalized_method = method.upper()
-            source_ref = f"API {normalized_method} {path}"
+            source_ref = f"{normalized_method} {path}"
             operation_parameters = operation.get("parameters", [])
             if not isinstance(operation_parameters, list):
                 operation_parameters = []
@@ -160,7 +187,10 @@ def parse_openapi(text: str) -> list[OpenAPIOperation]:
             if not isinstance(request_body, dict):
                 request_body = None
             responses = operation.get("responses", {})
-            success_status = _success_status(responses, source_ref)
+            success_status = _success_status(responses)
+            if success_status is None:
+                skipped.append(source_ref)
+                continue
             summary = operation.get("summary") or operation.get("operationId") or (
                 f"{normalized_method} {path}"
             )
@@ -179,10 +209,22 @@ def parse_openapi(text: str) -> list[OpenAPIOperation]:
                 )
             )
 
+    if skipped and not operations:
+        raise ValueError(
+            "No operation in this OpenAPI document documents a success response "
+            "(2xx or 3xx), so there is no expected status to test against."
+        )
     if not operations:
         raise ValueError("OpenAPI document does not contain any supported operations.")
-    return operations
+    info = document.get("info")
+    title = str(info.get("title") or "") if isinstance(info, dict) else ""
+    return OpenAPIDocument(
+        title=title.strip()[:MAX_STORY_TITLE_CHARS] or "API tests",
+        operations=operations,
+        skipped=skipped,
+    )
 
 
-def load_openapi_file(path: str | Path) -> list[OpenAPIOperation]:
-    return parse_openapi(Path(path).read_text(encoding="utf-8"))
+def load_openapi_file(path: str | Path) -> OpenAPIDocument:
+    return parse_openapi_document(Path(path).read_text(encoding="utf-8"))
+

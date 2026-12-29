@@ -1,3 +1,4 @@
+from conftest import make_case
 from testgen.schema import Category, ReviewItem, TestCase as Case
 from testgen.validation import flag_test_cases
 
@@ -65,7 +66,7 @@ def test_flags_low_value_expected_result_steps_and_generic_title():
     assert flag_test_cases([item])[0].flags == [
         "Low value: title is too generic",
         "Low value: expected result is vague",
-        "Low value: fewer than 2 meaningful steps",
+        "Low value: no meaningful steps",
     ]
 
 
@@ -91,3 +92,24 @@ def test_preserves_existing_flags_and_does_not_mutate_input():
 
     assert flagged[0].flags == ["Existing validation note"]
     assert item.flags == ["Existing validation note"]
+
+
+def test_does_not_flag_a_clear_single_step_test():
+    item = _item(
+        "TC-001",
+        "Logout link ends the session",
+        steps=["Click the Log out link in the header"],
+        expected_result="The login page is displayed",
+    )
+
+    assert flag_test_cases([item])[0].flags == []
+
+
+def test_only_whole_words_count_as_vague():
+    def flags(result):
+        case = make_case(steps=["Log in with the password"], expected_results=[result])
+        return flag_test_cases([ReviewItem(id="TC-001", test_case=case)])[0].flags
+
+    assert flags("The user is successfully logged in and sees the dashboard") == []
+    assert flags("The login is successful and the attempt counter is reset to zero") == []
+    assert flags("The login is successful.") == ["Low value: expected result is vague"]
